@@ -12,6 +12,7 @@ readme = "./README.md"
 
 [dependencies]
 ark-bn254 = "0.6"
+ark-bls12-381 = "0.6"
 ark-ec = { version = "0.6", default-features = false }
 ark-ff = { version = "0.6", features = ["asm"] }
 ark-groth16 = "0.6"
@@ -24,6 +25,7 @@ eyre = "0.6"
 icicle-core = { git = "https://github.com/ingonyama-zk/icicle-snark.git" }
 icicle-runtime = { git = "https://github.com/ingonyama-zk/icicle-snark.git" }
 icicle-bn254 = { git = "https://github.com/ingonyama-zk/icicle-snark.git" }
+icicle-bls12-381 = { git = "https://github.com/ingonyama-zk/icicle-snark.git" }
 mpc-core = { git = "https://github.com/TaceoLabs/co-snarks", rev = "280fb91ee6ef387daafb8ad42585a40904df869e" }
 mpc-net = { git = "https://github.com/TaceoLabs/co-snarks", rev = "280fb91ee6ef387daafb8ad42585a40904df869e", features = [
     "local",

@@ -45,13 +45,15 @@ cmake -S . -B build \
 cmake --build build -j
 ```
 
+For BLS12-381, use `-DCURVE=bls12_381` and a separate build directory.
+
 ---
 
 ## Changing curves
 
 CMake caches configuration **per build directory**.
 
-If you re-build icicle switching to different curve (for example `bn254 → bls12_377`), you must
+If you re-build icicle switching to a different curve (for example `bn254 → bls12_381`), you must
 remove the cached `FIELD`flag:
 
 

@@ -9,8 +9,9 @@ mod utils;
 use icicle_runtime::runtime;
 
 pub use groth16_gpu::{
-    Bn254PreparedKey, CircomReduction, Groth16, Groth16Prover, LibSnarkReduction, R1CSToQAP,
-    Rep3CoGroth16, Rep3CoGroth16Prover, ShamirCoGroth16, ShamirCoGroth16Prover, prepare_bn254_key,
+    Bls12_381PreparedKey, Bn254PreparedKey, CircomReduction, Groth16, Groth16Prover,
+    LibSnarkReduction, PreparedKey, R1CSToQAP, Rep3CoGroth16, Rep3CoGroth16Prover, ShamirCoGroth16,
+    ShamirCoGroth16Prover, SupportedPairing, prepare_bn254_key, prepare_key,
 };
 
 pub fn load_backend_from_env_and_set_device(device_idx: i32) {
@@ -24,7 +25,7 @@ pub fn load_backend_from_env_and_set_device(device_idx: i32) {
 #[cfg(test)]
 mod tests {
 
-    // use ark_bls12_377::Bls12_377;
+    use ark_bls12_381::Bls12_381;
     use ark_bn254::Bn254;
 
     use ark_ff::UniformRand;
@@ -189,6 +190,44 @@ mod tests {
                 cpu_prove =
                     co_groth16::Groth16::<Bn254>::plain_prove::<co_groth16::CircomReduction>,
                 gpu_prove = Groth16::<Bn254>::plain_prove::<CircomReduction>,
+                pkey = &pkey,
+                prepared_key = Some(Arc::new(prepared_key)),
+                matrices = &matrices,
+                witness = witness,
+                silent = false
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires building the icicle backend with -DCURVE=bls12_381"]
+    fn create_proof_multiplier2_bls12_381() {
+        load_backend_from_env_and_set_device(0);
+
+        for check in [CheckElement::Yes, CheckElement::No] {
+            let zkey_file =
+                File::open("test_vectors/Groth16/bls12_381/multiplier2/circuit.zkey").unwrap();
+            let witness_file =
+                File::open("test_vectors/Groth16/bls12_381/multiplier2/witness.wtns").unwrap();
+
+            let witness = Witness::<ark_bls12_381::Fr>::from_reader(witness_file).unwrap();
+            let zkey = Zkey::<Bls12_381>::from_reader(zkey_file, check).unwrap();
+            let (matrices, pkey) = zkey.into();
+            let witness = SharedWitness {
+                public_inputs: witness.values[..matrices.num_instance_variables].to_vec(),
+                witness: witness.values[matrices.num_instance_variables..].to_vec(),
+            };
+
+            let prepared_key = crate::prepare_key::<Bls12_381, CircomReduction>(
+                &pkey,
+                matrices.num_constraints,
+                matrices.num_instance_variables,
+            );
+
+            run_provers!(
+                cpu_prove =
+                    co_groth16::Groth16::<Bls12_381>::plain_prove::<co_groth16::CircomReduction>,
+                gpu_prove = Groth16::<Bls12_381>::plain_prove::<CircomReduction>,
                 pkey = &pkey,
                 prepared_key = Some(Arc::new(prepared_key)),
                 matrices = &matrices,
@@ -577,72 +616,4 @@ mod tests {
             threads.pop().unwrap().join().unwrap();
         }
     }
-
-    // bls12_377/LibSnarkReduction support removed: not needed for our case atm,
-    // and its h_query/domain_size length mismatch with LibSnarkReduction was
-    // causing problems.
-    // fn proof_libsnark_penumbra_bls12_377(circuit: &str) {
-    //     load_backend_from_env_and_set_device(0);
-
-    //     let pkey_file = File::open(format!(
-    //         "test_vectors/Groth16/bls12_377/{circuit}/circuit.pk"
-    //     ))
-    //     .unwrap();
-    //     let a_file = File::open(format!("test_vectors/Groth16/bls12_377/{circuit}/a.bin")).unwrap();
-    //     let b_file = File::open(format!("test_vectors/Groth16/bls12_377/{circuit}/b.bin")).unwrap();
-    //     let c_file = File::open(format!("test_vectors/Groth16/bls12_377/{circuit}/c.bin")).unwrap();
-    //     let witness_file = File::open(format!(
-    //         "test_vectors/Groth16/bls12_377/{circuit}/witness.wtns"
-    //     ))
-    //     .unwrap();
-
-    //     let witness = Witness::<ark_bls12_377::Fr>::from_reader(witness_file).unwrap();
-    //     let pkey = ProvingKey::<Bls12_377>::deserialize_uncompressed_unchecked(pkey_file).unwrap();
-    //     // TODO once we can serde ConstraintMatrices, we dont need to do this anymore
-    //     let a = Matrix::<ark_bls12_377::Fr>::deserialize_uncompressed(a_file).unwrap();
-    //     let b = Matrix::<ark_bls12_377::Fr>::deserialize_uncompressed(b_file).unwrap();
-    //     let c = Matrix::<ark_bls12_377::Fr>::deserialize_uncompressed(c_file).unwrap();
-    //     let matrices = ConstraintMatrices {
-    //         num_instance_variables: pkey.b_g1_query.len() - pkey.l_query.len(),
-    //         num_witness_variables: pkey.a_query.len() - pkey.b_g1_query.len() + pkey.l_query.len(),
-    //         num_constraints: a.len(),
-    //         a_num_non_zero: a.len(),
-    //         b_num_non_zero: b.len(),
-    //         c_num_non_zero: c.len(),
-    //         a,
-    //         b,
-    //         c,
-    //     };
-
-    //     let public_input = witness.values[..matrices.num_instance_variables].to_vec();
-    //     let witness = SharedWitness {
-    //         public_inputs: public_input.clone(),
-    //         witness: witness.values[matrices.num_instance_variables..].to_vec(),
-    //     };
-    //     run_provers!(
-    //         cpu_prove =
-    //             co_groth16::Groth16::<Bls12_377>::plain_prove::<co_groth16::LibSnarkReduction>,
-    //         gpu_prove = Groth16::<Bls12_377>::plain_prove::<LibSnarkReduction>,
-    //         pkey = &pkey,
-    //         prepared_key = None,
-    //         matrices = &matrices,
-    //         witness = witness,
-    //         silent = false
-    //     );
-    // }
-
-    // #[test]
-    // fn proof_libsnark_penumbra_spend_bls12_377() {
-    //     proof_libsnark_penumbra_bls12_377("penumbra_spend");
-    // }
-
-    // #[test]
-    // fn proof_libsnark_penumbra_output_bls12_377() {
-    //     proof_libsnark_penumbra_bls12_377("penumbra_output");
-    // }
-
-    // #[test]
-    // fn proof_libsnark_penumbra_delegator_vote_bls12_377() {
-    //     proof_libsnark_penumbra_bls12_377("penumbra_delegator_vote");
-    // }
 }

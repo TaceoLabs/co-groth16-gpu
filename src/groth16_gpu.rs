@@ -1,5 +1,6 @@
 //! A Groth16 proof protocol that uses a collaborative MPC protocol to generate the proof.
 use crate::gpu_utils::{PRECOMPUTE_FACTOR_G1, PRECOMPUTE_FACTOR_G2, get_first, msm_async};
+use ark_bls12_381::Bls12_381;
 use ark_bn254::Bn254;
 use co_circom_types::SharedWitness;
 use co_groth16::ConstraintMatrices;
@@ -16,7 +17,7 @@ use std::{marker::PhantomData, mem::transmute};
 
 use icicle_core::msm::MSM;
 
-use crate::bridges::{ArkIcicleBridge, Bn254Bridge, ark_scalars_to_device_into};
+use crate::bridges::{ArkIcicleBridge, Bls12_381Bridge, Bn254Bridge, ark_scalars_to_device_into};
 use crate::gpu_utils::{Proof, ProofStreams, ProvingKey, VerifyingKey};
 use crate::mpc::CircomGroth16Prover;
 use crate::mpc::plain::PlainGroth16Driver;
@@ -70,26 +71,42 @@ struct CoGroth16Icicle<B: ArkIcicleBridge, T: CircomGroth16Prover<B::IcicleScala
     public_inputs: DeviceVec<B::IcicleScalarField>,
 }
 
-pub type Bn254PreparedKey = ProvingKey<
-    <Bn254Bridge as ArkIcicleBridge>::IcicleScalarField,
-    <Bn254Bridge as ArkIcicleBridge>::IcicleG1,
-    <Bn254Bridge as ArkIcicleBridge>::IcicleG2,
+/// Pairings supported by the GPU prover and their matching Icicle implementation.
+pub trait SupportedPairing: ark_ec::pairing::Pairing {
+    type Bridge: ArkIcicleBridge<
+            ArkPairing = Self,
+            ArkScalarField = Self::ScalarField,
+            ArkG1Affine = Self::G1Affine,
+            ArkG2Affine = Self::G2Affine,
+            ArkG1 = Self::G1,
+            ArkG2 = Self::G2,
+        >;
+}
+
+impl SupportedPairing for Bn254 {
+    type Bridge = Bn254Bridge;
+}
+
+impl SupportedPairing for Bls12_381 {
+    type Bridge = Bls12_381Bridge;
+}
+
+/// A proving key for the pairing `P`, prepared on the device.
+pub type PreparedKey<P> = ProvingKey<
+    <<P as SupportedPairing>::Bridge as ArkIcicleBridge>::IcicleScalarField,
+    <<P as SupportedPairing>::Bridge as ArkIcicleBridge>::IcicleG1,
+    <<P as SupportedPairing>::Bridge as ArkIcicleBridge>::IcicleG2,
 >;
 
-// bls12_377/LibSnarkReduction support removed: not needed for our case atm,
-// and its h_query/domain_size length mismatch with LibSnarkReduction was
-// causing problems.
-// type Bls12_377PreparedKey = ProvingKey<
-//     <Bls12_377Bridge as ArkIcicleBridge>::IcicleScalarField,
-//     <Bls12_377Bridge as ArkIcicleBridge>::IcicleG1,
-//     <Bls12_377Bridge as ArkIcicleBridge>::IcicleG2,
-// >;
+pub type Bn254PreparedKey = PreparedKey<Bn254>;
+pub type Bls12_381PreparedKey = PreparedKey<Bls12_381>;
 
-pub fn prepare_bn254_key<R: R1CSToQAP>(
-    pkey: &ark_groth16::ProvingKey<Bn254>,
+/// Prepares `pkey` on the device for the reduction `R`.
+pub fn prepare_key<P: SupportedPairing, R: R1CSToQAP>(
+    pkey: &ark_groth16::ProvingKey<P>,
     num_constraints: usize,
     num_instance_variables: usize,
-) -> Bn254PreparedKey {
+) -> PreparedKey<P> {
     ProvingKey::from_ark(
         pkey,
         num_constraints,
@@ -98,18 +115,14 @@ pub fn prepare_bn254_key<R: R1CSToQAP>(
     )
 }
 
-// pub fn prepare_bls12_377_key<R: R1CSToQAP>(
-//     pkey: &ark_groth16::ProvingKey<ark_bls12_377::Bls12_377>,
-//     num_constraints: usize,
-//     num_instance_variables: usize,
-// ) -> Bls12_377PreparedKey {
-//     ProvingKey::from_ark(
-//         pkey,
-//         num_constraints,
-//         num_instance_variables,
-//         R::requires_eval_c(),
-//     )
-// }
+/// BN254-specific [`prepare_key`], kept for backwards compatibility.
+pub fn prepare_bn254_key<R: R1CSToQAP>(
+    pkey: &ark_groth16::ProvingKey<Bn254>,
+    num_constraints: usize,
+    num_instance_variables: usize,
+) -> Bn254PreparedKey {
+    prepare_key::<Bn254, R>(pkey, num_constraints, num_instance_variables)
+}
 
 impl<B: ArkIcicleBridge, T: CircomGroth16Prover<B::IcicleScalarField>> CoGroth16Icicle<B, T> {
     /// Allocates all device buffers and streams for repeated proving with the given key.
@@ -438,39 +451,7 @@ impl<B: ArkIcicleBridge, T: CircomGroth16Prover<B::IcicleScalarField>> CoGroth16
     }
 }
 
-/// Transmutes the prove inputs from the generic pairing `P` into a concrete pairing.
-/// Yields `(matrices, witness_shares, public_inputs)`.
-///
-/// # Safety / Invariant
-/// Only sound when `P` *is* the destination pairing, i.e. the values are actually built
-/// for it and merely referenced through the generic types.
-macro_rules! cast_prove_inputs {
-    ($SrcShare:ty => $DstShare:ty, $DstField:ty, $matrices:expr, $private_witness:expr) => {{
-        unsafe {
-            (
-                transmute::<&ConstraintMatrices<P::ScalarField>, &ConstraintMatrices<$DstField>>(
-                    $matrices,
-                ),
-                transmute::<&[$SrcShare], &[$DstShare]>($private_witness.witness.as_slice()),
-                transmute::<&[P::ScalarField], &[$DstField]>(
-                    $private_witness.public_inputs.as_slice(),
-                ),
-            )
-        }
-    }};
-}
-
-/// Transmutes a proof over the concrete pairing `Src` back to the generic `Dst`.
-///
-/// # Safety
-/// Only sound when `Src` and `Dst` are the same concrete pairing.
-unsafe fn cast_proof<Src: ark_ec::pairing::Pairing, Dst: ark_ec::pairing::Pairing>(
-    proof: ark_groth16::Proof<Src>,
-) -> ark_groth16::Proof<Dst> {
-    unsafe { transmute::<&ark_groth16::Proof<Src>, &ark_groth16::Proof<Dst>>(&proof) }.clone()
-}
-
-impl<P: ark_ec::pairing::Pairing> Groth16<P> {
+impl<P: SupportedPairing> Groth16<P> {
     /// *Locally* create a `Groth16` proof. This is just the [`CoGroth16`] prover
     /// initialized with the [`PlainGroth16Driver`].
     ///
@@ -481,16 +462,12 @@ impl<P: ark_ec::pairing::Pairing> Groth16<P> {
     /// [`Groth16Prover::prove`] repeatedly.
     pub fn plain_prove<R: R1CSToQAP>(
         pkey: &ark_groth16::ProvingKey<P>,
-        prepared_bn_254_key: Option<Arc<Bn254PreparedKey>>,
+        prepared_key: Option<Arc<PreparedKey<P>>>,
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, P::ScalarField>,
     ) -> Result<ark_groth16::Proof<P>> {
-        let mut prover = match prepared_bn_254_key {
-            Some(prepared_key)
-                if std::any::TypeId::of::<P>() == std::any::TypeId::of::<ark_bn254::Bn254>() =>
-            {
-                Groth16Prover::<P, R>::from_prepared_bn254_key(prepared_key)
-            }
+        let mut prover = match prepared_key {
+            Some(prepared_key) => Groth16Prover::<P, R>::from_prepared_key(prepared_key),
             _ => Groth16Prover::<P, R>::new(pkey, matrices),
         };
         prover.prove(matrices, private_witness)
@@ -502,48 +479,32 @@ impl<P: ark_ec::pairing::Pairing> Groth16<P> {
 /// The constructor prepares the proving key on the device and allocates all scratch
 /// buffers and streams, so repeated [`Self::prove`] calls only pay for the
 /// witness-dependent uploads and compute.
-///
-/// Only BN254 is supported; bls12_377/LibSnarkReduction support was removed since its
-/// h_query/domain_size length mismatch with LibSnarkReduction was causing real problems.
-pub struct Groth16Prover<P, R = CircomReduction> {
-    inner: CoGroth16Icicle<Bn254Bridge, PlainGroth16Driver>,
+pub struct Groth16Prover<P: SupportedPairing, R = CircomReduction> {
+    inner: CoGroth16Icicle<P::Bridge, PlainGroth16Driver>,
     phantom_data: PhantomData<(P, R)>,
 }
 
-impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Groth16Prover<P, R> {
+impl<P: SupportedPairing, R: R1CSToQAP> Groth16Prover<P, R> {
     /// Prepares the proving key on the device and creates a prover.
     pub fn new(
         pkey: &ark_groth16::ProvingKey<P>,
         matrices: &ConstraintMatrices<P::ScalarField>,
     ) -> Self {
-        let inner = if std::any::TypeId::of::<P>() == std::any::TypeId::of::<ark_bn254::Bn254>() {
-            // SAFETY: P == Bn254, checked above
-            let pkey = unsafe {
-                transmute::<&ark_groth16::ProvingKey<P>, &ark_groth16::ProvingKey<ark_bn254::Bn254>>(
-                    pkey,
-                )
-            };
-            let prepared_key = prepare_bn254_key::<R>(
-                pkey,
-                matrices.num_constraints,
-                matrices.num_instance_variables,
-            );
-            CoGroth16Icicle::new(Arc::new(prepared_key), R::requires_eval_c())
-        } else {
-            panic!("Unsupported pairing")
-        };
+        let prepared_key = prepare_key::<P, R>(
+            pkey,
+            matrices.num_constraints,
+            matrices.num_instance_variables,
+        );
+        let inner = CoGroth16Icicle::new(Arc::new(prepared_key), R::requires_eval_c());
         Self {
             inner,
             phantom_data: PhantomData,
         }
     }
 
-    /// Creates a BN254 prover from an already device-prepared proving key, which must
+    /// Creates a prover from an already device-prepared proving key, which must
     /// have been prepared for the same reduction `R`.
-    pub fn from_prepared_bn254_key(prepared_key: Arc<Bn254PreparedKey>) -> Self {
-        if std::any::TypeId::of::<P>() != std::any::TypeId::of::<ark_bn254::Bn254>() {
-            panic!("Unsupported pairing");
-        }
+    pub fn from_prepared_key(prepared_key: Arc<PreparedKey<P>>) -> Self {
         Self {
             inner: CoGroth16Icicle::new(prepared_key, R::requires_eval_c()),
             phantom_data: PhantomData,
@@ -556,38 +517,38 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Groth16Prover<P, R> {
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, P::ScalarField>,
     ) -> Result<ark_groth16::Proof<P>> {
-        // SAFETY (all casts below): `new`/`from_prepared_bn254_key` only succeed for P == Bn254.
-        let (matrices, witness, public_inputs) = cast_prove_inputs!(
-            P::ScalarField => ark_bn254::Fr,
-            ark_bn254::Fr,
-            matrices,
-            private_witness
-        );
         let icicle_proof = self
             .inner
             .prove::<_, R, co_groth16::mpc::PlainGroth16Driver>(
                 &(),
                 &mut (),
                 matrices,
-                public_inputs,
-                witness,
+                &private_witness.public_inputs,
+                &private_witness.witness,
             )?;
-        Ok(unsafe { cast_proof(icicle_proof.to_ark::<Bn254Bridge>()) })
+        Ok(icicle_proof.to_ark::<P::Bridge>())
     }
 }
 
-impl<P: ark_ec::pairing::Pairing> Rep3CoGroth16<P> {
+impl<R: R1CSToQAP> Groth16Prover<Bn254, R> {
+    /// Backwards-compatible BN254-specific constructor.
+    pub fn from_prepared_bn254_key(prepared_key: Arc<Bn254PreparedKey>) -> Self {
+        Self::from_prepared_key(prepared_key)
+    }
+}
+
+impl<P: SupportedPairing> Rep3CoGroth16<P> {
     /// This is a one-shot convenience wrapper around [`Rep3CoGroth16Prover`]; to amortize
     /// GPU setup cost over multiple proofs, construct a [`Rep3CoGroth16Prover`] once and
     /// call [`Rep3CoGroth16Prover::prove`] repeatedly.
     pub fn prove<N: Network, R: R1CSToQAP>(
         net: &N,
         pkey: &ark_groth16::ProvingKey<P>,
-        prepared_bn254_key: Option<Arc<Bn254PreparedKey>>,
+        prepared_key: Option<Arc<PreparedKey<P>>>,
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, Rep3PrimeFieldShare<P::ScalarField>>,
     ) -> Result<ark_groth16::Proof<P>> {
-        let mut prover = match prepared_bn254_key {
+        let mut prover = match prepared_key {
             Some(prepared_key) => Rep3CoGroth16Prover::<P, R>::from_prepared_key(prepared_key),
             None => Rep3CoGroth16Prover::<P, R>::new(pkey, matrices),
         };
@@ -603,7 +564,7 @@ impl<P: ark_ec::pairing::Pairing> Rep3CoGroth16<P> {
     pub fn prove_with_shamir_bridge<N: Network, R: R1CSToQAP>(
         net: &N,
         pkey: &ark_groth16::ProvingKey<P>,
-        prepared_bn254_key: Option<Arc<Bn254PreparedKey>>,
+        prepared_key: Option<Arc<PreparedKey<P>>>,
         matrices: &ConstraintMatrices<P::ScalarField>,
         witness: SharedWitness<P::ScalarField, Rep3PrimeFieldShare<P::ScalarField>>,
     ) -> Result<ark_groth16::Proof<P>> {
@@ -616,7 +577,7 @@ impl<P: ark_ec::pairing::Pairing> Rep3CoGroth16<P> {
             3, // number of parties is 3 for REP3
             1, // threshold is 1 for REP3
             pkey,
-            prepared_bn254_key,
+            prepared_key,
             matrices,
             SharedWitness {
                 public_inputs: witness.public_inputs,
@@ -626,7 +587,7 @@ impl<P: ark_ec::pairing::Pairing> Rep3CoGroth16<P> {
     }
 }
 
-impl<P: ark_ec::pairing::Pairing> ShamirCoGroth16<P> {
+impl<P: SupportedPairing> ShamirCoGroth16<P> {
     /// Create a proof by running the collaborative Groth16 prover under Shamir secret sharing,
     /// secure against `threshold` semi-honest corruptions among `num_parties` parties.
     /// `num_parties` must be at least `2 * threshold + 1`, since `g_c` is opened as a
@@ -642,11 +603,11 @@ impl<P: ark_ec::pairing::Pairing> ShamirCoGroth16<P> {
         num_parties: usize,
         threshold: usize,
         pkey: &ark_groth16::ProvingKey<P>,
-        prepared_bn254_key: Option<Arc<Bn254PreparedKey>>,
+        prepared_key: Option<Arc<PreparedKey<P>>>,
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, ShamirPrimeFieldShare<P::ScalarField>>,
     ) -> Result<ark_groth16::Proof<P>> {
-        let mut prover = match prepared_bn254_key {
+        let mut prover = match prepared_key {
             Some(prepared_key) => ShamirCoGroth16Prover::<P, R>::from_prepared_key(
                 num_parties,
                 threshold,
@@ -663,20 +624,15 @@ impl<P: ark_ec::pairing::Pairing> ShamirCoGroth16<P> {
 /// The constructor allocates all GPU resources (device-resident proving key, scratch
 /// buffers, streams), so repeated [`Self::prove`] calls only pay for the
 /// witness-dependent uploads and compute.
-///
-/// Currently only supports BN254.
-pub struct Rep3CoGroth16Prover<P, R = CircomReduction> {
-    inner: CoGroth16Icicle<Bn254Bridge, Rep3Groth16Driver>,
+pub struct Rep3CoGroth16Prover<P: SupportedPairing, R = CircomReduction> {
+    inner: CoGroth16Icicle<P::Bridge, Rep3Groth16Driver>,
     phantom_data: PhantomData<(P, R)>,
 }
 
-impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
+impl<P: SupportedPairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
     /// Creates a prover from an already device-prepared proving key, which must have been
     /// prepared for the same reduction `R`.
-    pub fn from_prepared_key(prepared_key: Arc<Bn254PreparedKey>) -> Self {
-        if std::any::TypeId::of::<P>() != std::any::TypeId::of::<ark_bn254::Bn254>() {
-            panic!("Unsupported pairing");
-        }
+    pub fn from_prepared_key(prepared_key: Arc<PreparedKey<P>>) -> Self {
         Self {
             inner: CoGroth16Icicle::new(prepared_key, R::requires_eval_c()),
             phantom_data: PhantomData,
@@ -688,16 +644,7 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
         pkey: &ark_groth16::ProvingKey<P>,
         matrices: &ConstraintMatrices<P::ScalarField>,
     ) -> Self {
-        if std::any::TypeId::of::<P>() != std::any::TypeId::of::<ark_bn254::Bn254>() {
-            panic!("Unsupported pairing");
-        }
-        // SAFETY: P == Bn254, checked above
-        let pkey = unsafe {
-            transmute::<&ark_groth16::ProvingKey<P>, &ark_groth16::ProvingKey<ark_bn254::Bn254>>(
-                pkey,
-            )
-        };
-        let prepared_key = prepare_bn254_key::<R>(
+        let prepared_key = prepare_key::<P, R>(
             pkey,
             matrices.num_constraints,
             matrices.num_instance_variables,
@@ -713,14 +660,6 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, Rep3PrimeFieldShare<P::ScalarField>>,
     ) -> Result<ark_groth16::Proof<P>> {
-        // SAFETY: the constructors guarantee P == Bn254
-        let (matrices, witness, public_inputs) = cast_prove_inputs!(
-            Rep3PrimeFieldShare<P::ScalarField> => Rep3PrimeFieldShare<ark_bn254::Fr>,
-            ark_bn254::Fr,
-            matrices,
-            private_witness
-        );
-
         let mut state = Rep3State::new(net, A2BType::default())?;
 
         let icicle_proof = self
@@ -729,11 +668,10 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
                 net,
                 &mut state,
                 matrices,
-                public_inputs,
-                witness,
+                &private_witness.public_inputs,
+                &private_witness.witness,
             )?;
-        // SAFETY: the constructors guarantee P == Bn254
-        Ok(unsafe { cast_proof(icicle_proof.to_ark::<Bn254Bridge>()) })
+        Ok(icicle_proof.to_ark::<P::Bridge>())
     }
 }
 
@@ -742,26 +680,21 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> Rep3CoGroth16Prover<P, R> {
 /// The constructor allocates all GPU resources (device-resident proving key, scratch
 /// buffers, streams), so repeated [`Self::prove`] calls only pay for the
 /// witness-dependent uploads and compute.
-///
-/// Currently only supports BN254.
-pub struct ShamirCoGroth16Prover<P, R = CircomReduction> {
+pub struct ShamirCoGroth16Prover<P: SupportedPairing, R = CircomReduction> {
     num_parties: usize,
     threshold: usize,
-    inner: CoGroth16Icicle<Bn254Bridge, ShamirGroth16Driver<ark_bn254::Fr>>,
+    inner: CoGroth16Icicle<P::Bridge, ShamirGroth16Driver<P::ScalarField>>,
     phantom_data: PhantomData<(P, R)>,
 }
 
-impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> ShamirCoGroth16Prover<P, R> {
+impl<P: SupportedPairing, R: R1CSToQAP> ShamirCoGroth16Prover<P, R> {
     /// Creates a prover from an already device-prepared proving key, which must have been
     /// prepared for the same reduction `R`.
     pub fn from_prepared_key(
         num_parties: usize,
         threshold: usize,
-        prepared_key: Arc<Bn254PreparedKey>,
+        prepared_key: Arc<PreparedKey<P>>,
     ) -> Self {
-        if std::any::TypeId::of::<P>() != std::any::TypeId::of::<ark_bn254::Bn254>() {
-            panic!("Unsupported pairing");
-        }
         Self {
             num_parties,
             threshold,
@@ -777,16 +710,7 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> ShamirCoGroth16Prover<P, R> {
         pkey: &ark_groth16::ProvingKey<P>,
         matrices: &ConstraintMatrices<P::ScalarField>,
     ) -> Self {
-        if std::any::TypeId::of::<P>() != std::any::TypeId::of::<ark_bn254::Bn254>() {
-            panic!("Unsupported pairing");
-        }
-        // SAFETY: P == Bn254, checked above
-        let pkey = unsafe {
-            transmute::<&ark_groth16::ProvingKey<P>, &ark_groth16::ProvingKey<ark_bn254::Bn254>>(
-                pkey,
-            )
-        };
-        let prepared_key = prepare_bn254_key::<R>(
+        let prepared_key = prepare_key::<P, R>(
             pkey,
             matrices.num_constraints,
             matrices.num_instance_variables,
@@ -802,14 +726,6 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> ShamirCoGroth16Prover<P, R> {
         matrices: &ConstraintMatrices<P::ScalarField>,
         private_witness: SharedWitness<P::ScalarField, ShamirPrimeFieldShare<P::ScalarField>>,
     ) -> Result<ark_groth16::Proof<P>> {
-        // SAFETY: the constructors guarantee P == Bn254
-        let (matrices, witness, public_inputs) = cast_prove_inputs!(
-            ShamirPrimeFieldShare<P::ScalarField> => ShamirPrimeFieldShare<ark_bn254::Fr>,
-            ark_bn254::Fr,
-            matrices,
-            private_witness
-        );
-
         // we need 2 corr rand pairs for the two rand calls and 4 for masking the two
         // openings of two degree-2t points each. Must match co-groth16's Shamir prover,
         // since all parties run the preprocessing together.
@@ -824,10 +740,9 @@ impl<P: ark_ec::pairing::Pairing, R: R1CSToQAP> ShamirCoGroth16Prover<P, R> {
                 net,
                 &mut state,
                 matrices,
-                public_inputs,
-                witness,
+                &private_witness.public_inputs,
+                &private_witness.witness,
             )?;
-        // SAFETY: the constructors guarantee P == Bn254
-        Ok(unsafe { cast_proof(icicle_proof.to_ark::<Bn254Bridge>()) })
+        Ok(icicle_proof.to_ark::<P::Bridge>())
     }
 }
